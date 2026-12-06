@@ -14,7 +14,7 @@ type Section = (&'static str, &'static [(&'static str, &'static str)]);
 const SECTIONS: &[Section] = &[
     ("Navigate", &[("j k", "Next / previous file"), ("d u", "Half page"), ("space b", "Full page"), ("g G", "Top / bottom"), ("h l", "Scroll sideways")]),
     ("Files", &[("m o", "Collapse / open file"), ("⌘O", "Find a file"), ("r", "Reload")]),
-    ("Review", &[("v", "Select lines (or drag)"), ("j k", "Extend the selection"), ("c", "Comment to an agent")]),
+    ("Review", &[("v", "Select lines (or drag)"), ("j k", "Extend the selection"), ("c", "Comment to an agent"), ("i", "Edit lines (esc saves)")]),
     ("Git", &[("⌘/", "Open the commit dialog"), ("⏎", "Commit"), ("⌘\\", "Commit and push"), ("⌘U", "Push")]),
     ("General", &[("⌥/", "Shortcuts"), ("q", "Quit")]),
 ];

@@ -36,11 +36,12 @@ tg help            # usage and keys
 | `⌘O` or `f` | File finder |
 | `⌘/` | Commit dialog |
 | `v` or click / drag | Select lines to comment on (`j` `k` extend, `c` comment, `esc` cancel) |
+| `i` | Edit lines in place (`↑` `↓` change line, `⏎` split, `esc` save) |
 | `r` | Reload |
 | `⌥/` or `?` | All shortcuts |
 | `q` | Quit |
 
-In the commit dialog: type a message, `Tab` to pick files (`Space` toggles, `a` toggles all), then `⏎` to commit, `⌘\` to commit and push, or `⌘U` to push. If your terminal doesn't pass `⌘` through, `Ctrl` works for the finder, commit dialog, and commit and push.
+In the commit dialog: type a message, `Tab` to pick files (`Space` toggles, `a` toggles all), then `⏎` to commit, `⌘\` to commit and push, or `⌘U` to push. Click **↺** next to a file to throw away all of its changes (it asks first). If your terminal doesn't pass `⌘` through, `Ctrl` works for the finder, commit dialog, and commit and push.
 
 ### Comment to an agent
 

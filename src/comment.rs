@@ -10,7 +10,7 @@ use ratatui::{
 
 use crate::agent::{self, Agent};
 use crate::commit::edit_text;
-use crate::view::{ACCENT, ADD_FG, BG, DEL_FG, FAINT, FIELD, MUTED, RAISED, TEXT, key_hints, panel};
+use crate::view::{ACCENT, ADD_FG, BG, DEL_FG, FAINT, FIELD, MUTED, RAISED, TEXT, input_spans, key_hints, panel};
 
 /// Diff lines shown above the input; the full excerpt is still sent.
 const PREVIEW_LINES: usize = 6;
@@ -139,19 +139,19 @@ pub fn draw(frame: &mut Frame, dialog: &mut CommentDialog, area: Rect) {
     // The selection sits in a darker inset, like a code block.
     frame.render_widget(Paragraph::new(lines).bg(BG), excerpt_area);
 
-    let text = if dialog.text.is_empty() { Span::raw("Leave a comment…").fg(FAINT) } else { Span::raw(dialog.text.as_str()).fg(TEXT) };
-    let mut input: Vec<Line> = vec![Line::from(vec![Span::raw(" › ").fg(ACCENT), text])];
-    if dialog.text.contains('\n') {
-        input = dialog
-            .text
-            .split('\n')
-            .enumerate()
-            .map(|(i, line)| Line::from(vec![Span::raw(if i == 0 { " › " } else { "   " }).fg(ACCENT), Span::raw(line).fg(TEXT)]))
-            .collect();
-    }
-    if let Some(last) = input.last_mut() {
-        last.push_span(Span::raw("▏").fg(ACCENT));
-    }
+    // Each typed line gets its own row; the cursor goes after the last one.
+    let lines: Vec<&str> = dialog.text.split('\n').collect();
+    let input: Vec<Line> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let margin = Span::raw(if i == 0 { " › " } else { "   " }).fg(ACCENT);
+            // Only a completely empty comment shows the placeholder, not a fresh empty last line.
+            let placeholder = if dialog.text.is_empty() { "Leave a comment…" } else { "" };
+            let text = if i + 1 == lines.len() { input_spans(line, placeholder, true) } else { vec![Span::raw(*line).fg(TEXT)] };
+            Line::from([vec![margin], text].concat())
+        })
+        .collect();
     // Keep the end of a long comment in view.
     let width = (input_area.width as usize).max(1);
     let rows: usize = input.iter().map(|line| line.width().div_ceil(width).max(1)).sum();

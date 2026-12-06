@@ -9,17 +9,22 @@ use ratatui::{
 };
 
 use crate::git::{self, FileDiff};
-use crate::view::{ACCENT, ADD_FG, DEL_FG, FAINT, FIELD, MUTED, RAISED, TEXT, key_hints, panel, status_letter};
+use crate::view::{ACCENT, ADD_FG, BG, DEL_FG, FAINT, FIELD, MUTED, RAISED, TEXT, input_spans, key_hints, panel, status_letter};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Action {
     Commit,
     CommitAndPush,
     Push,
+    /// Throw away every change to the file at this index.
+    Discard(usize),
 }
 
+/// Width of the undo button at the right of each file row.
+const UNDO_WIDTH: u16 = 6;
+
 const BUTTONS: [(Action, &str); 3] =
-    [(Action::Commit, " Commit ⏎ "), (Action::CommitAndPush, " Commit & Push ⌘\\ "), (Action::Push, " Push ⌘U ")];
+    [(Action::Commit, " Commit ⏎ "), (Action::CommitAndPush, " Commit & Push ⌘ \\ "), (Action::Push, " Push ⌘ U ")];
 
 enum Notice {
     Working(&'static str),
@@ -37,6 +42,10 @@ pub struct CommitDialog {
     message_area: Rect,
     list_area: Rect,
     button_areas: [Rect; 3],
+    /// The file whose undo button was clicked: a prompt asks before anything is thrown away.
+    confirm_discard: Option<usize>,
+    /// The prompt's Discard and Cancel buttons.
+    confirm_areas: [Rect; 2],
 }
 
 impl CommitDialog {
@@ -51,6 +60,8 @@ impl CommitDialog {
             message_area: Rect::default(),
             list_area: Rect::default(),
             button_areas: [Rect::default(); 3],
+            confirm_discard: None,
+            confirm_areas: [Rect::default(); 2],
         };
         dialog.reset_files(files);
         dialog
@@ -59,13 +70,14 @@ impl CommitDialog {
     /// Everything starts selected, with the message box focused.
     pub fn reset_files(&mut self, files: usize) {
         self.files_focused = false;
+        self.confirm_discard = None;
         self.selected = vec![true; files];
         self.state.select(if files == 0 { None } else { Some(0) });
     }
 
     /// Validates, then returns the action for the caller to run after the next redraw.
     fn request(&mut self, action: Action) -> Option<Action> {
-        if action != Action::Push {
+        if matches!(action, Action::Commit | Action::CommitAndPush) {
             if self.message.trim().is_empty() {
                 self.notice = Some(Notice::Error("Write a commit message first".into()));
                 return None;
@@ -75,12 +87,20 @@ impl CommitDialog {
                 return None;
             }
         }
-        self.notice = Some(Notice::Working(if action == Action::Commit { "Committing…" } else { "Pushing…" }));
+        self.notice = Some(Notice::Working(match action {
+            Action::Commit => "Committing…",
+            Action::Discard(_) => "Discarding…",
+            _ => "Pushing…",
+        }));
         Some(action)
     }
 
     pub fn run(&mut self, action: Action, files: &[FileDiff], branch: &str) {
         let result = (|| -> Result<String> {
+            if let Action::Discard(i) = action {
+                git::discard(&files[i])?;
+                return Ok(format!("Discarded changes to {}", files[i].path));
+            }
             let mut done = Vec::new();
             if action != Action::Push {
                 let paths: Vec<&str> = files
@@ -110,6 +130,10 @@ impl CommitDialog {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let cmd = key.modifiers.contains(KeyModifiers::SUPER);
         self.notice = None;
+        // Any key cancels a pending discard; only the Discard button confirms it.
+        if self.confirm_discard.take().is_some() {
+            return None;
+        }
         match key.code {
             // Legacy terminals report Ctrl+\ as Ctrl+4.
             KeyCode::Char('\\') if ctrl || cmd => return self.request(Action::CommitAndPush),
@@ -143,12 +167,23 @@ impl CommitDialog {
             MouseEventKind::ScrollDown if self.list_area.contains(pos) => self.move_cursor(1),
             MouseEventKind::ScrollUp if self.list_area.contains(pos) => self.move_cursor(-1),
             MouseEventKind::Down(MouseButton::Left) => {
+                // A pending discard runs only from the prompt's Discard button; any other click cancels it.
+                if let Some(i) = self.confirm_discard.take() {
+                    if self.confirm_areas[0].contains(pos) {
+                        return self.request(Action::Discard(i));
+                    }
+                    return None;
+                }
                 if let Some(i) = self.button_areas.iter().position(|area| area.contains(pos)) {
                     return self.request(BUTTONS[i].0);
                 }
                 if self.list_area.contains(pos) {
                     let i = self.state.offset() + (mouse.row - self.list_area.y) as usize;
-                    if i < self.selected.len() {
+                    let undo = mouse.column >= self.list_area.right().saturating_sub(UNDO_WIDTH);
+                    if undo && i < self.selected.len() {
+                        self.notice = None;
+                        self.confirm_discard = Some(i);
+                    } else if i < self.selected.len() {
                         self.files_focused = true;
                         self.state.select(Some(i));
                         self.selected[i] = !self.selected[i];
@@ -226,20 +261,27 @@ pub fn draw(frame: &mut Frame, dialog: &mut CommitDialog, files: &[FileDiff], ar
     let room = (message_area.width as usize).saturating_sub(5);
     let skip = dialog.message.chars().count().saturating_sub(room);
     let message: String = dialog.message.chars().skip(skip).collect();
-    let text = if message.is_empty() { Span::raw("Commit message…").fg(FAINT) } else { Span::raw(message).fg(TEXT) };
-    let cursor = if dialog.files_focused { Span::raw("") } else { Span::raw("▏").fg(ACCENT) };
     let prompt = Span::raw(" › ").fg(if dialog.files_focused { FAINT } else { ACCENT });
-    frame.render_widget(Line::from(vec![prompt, text, cursor]).bg(FIELD), message_area);
+    let text = input_spans(&message, "Commit message…", !dialog.files_focused);
+    frame.render_widget(Line::from([vec![prompt], text].concat()).bg(FIELD), message_area);
 
     let items: Vec<ListItem> = files
         .iter()
         .zip(&dialog.selected)
-        .map(|(file, &selected)| {
+        .enumerate()
+        .map(|(i, (file, &selected))| {
             let (dir, name) = file.path.rsplit_once('/').map_or(("", file.path.as_str()), |(d, n)| (d, n));
             let (letter, fg) = status_letter(file.status);
             let stats = format!("+{} -{}", file.added, file.removed);
-            let used = 7 + name.chars().count() + 2 + dir.chars().count() + stats.len() + 2;
+            let used = 7 + name.chars().count() + 2 + dir.chars().count() + stats.len() + UNDO_WIDTH as usize;
             let pad = (list_area.width as usize).saturating_sub(used);
+            // A revert arrow in a pill-shaped button; red while its discard prompt is open.
+            let (pill, arrow) = if dialog.confirm_discard == Some(i) { (DEL_FG, BG) } else { (FIELD, TEXT) };
+            let undo = [
+                Span::raw(" ▐").fg(pill),
+                Span::raw(" ↺ ").fg(arrow).bg(pill).bold(),
+                Span::raw("▌").fg(pill),
+            ];
             let check = if selected { Span::raw(" ● ").fg(ACCENT) } else { Span::raw(" ○ ").fg(FAINT) };
             ListItem::new(Line::from(vec![
                 check,
@@ -249,8 +291,10 @@ pub fn draw(frame: &mut Frame, dialog: &mut CommitDialog, files: &[FileDiff], ar
                 Span::raw(" ".repeat(pad)),
                 Span::raw(format!("+{}", file.added)).fg(ADD_FG),
                 Span::raw(format!(" -{}", file.removed)).fg(DEL_FG),
-                Span::raw("  "),
-            ]))
+            ]
+            .into_iter()
+            .chain(undo)
+            .collect::<Vec<_>>()))
         })
         .collect();
     let highlight = if dialog.files_focused { Style::new().bg(RAISED) } else { Style::new() };
@@ -269,6 +313,22 @@ pub fn draw(frame: &mut Frame, dialog: &mut CommitDialog, files: &[FileDiff], ar
     let summary = Line::from(format!("{count} of {} files  ", files.len())).fg(MUTED).right_aligned();
     frame.render_widget(summary, buttons_area);
 
+    if let Some(i) = dialog.confirm_discard {
+        // Ask before throwing anything away: Discard confirms, anything else cancels.
+        let buttons = [Span::raw(" Discard ").fg(BG).bg(DEL_FG).bold(), Span::raw(" Cancel ").fg(TEXT).bg(RAISED)];
+        let width: u16 = buttons.iter().map(|b| b.width() as u16 + 2).sum();
+        let question = format!(" Discard all changes to {}? Can't be undone.", files[i].path);
+        let text_area = Rect { width: notice_area.width.saturating_sub(width), ..notice_area };
+        frame.render_widget(Span::raw(question).fg(DEL_FG).bold(), text_area);
+        let mut x = notice_area.right().saturating_sub(width);
+        for (button, area) in buttons.into_iter().zip(dialog.confirm_areas.iter_mut()) {
+            *area = Rect { x, width: button.width() as u16, ..notice_area };
+            x += area.width + 2;
+            frame.render_widget(button, *area);
+        }
+        return;
+    }
+    dialog.confirm_areas = [Rect::default(); 2];
     let notice = match &dialog.notice {
         Some(Notice::Working(text)) => Span::raw(format!(" {text}")).fg(MUTED),
         Some(Notice::Done(text)) => Span::raw(format!(" ✓ {text}")).fg(ADD_FG),

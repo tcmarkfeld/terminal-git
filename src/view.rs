@@ -14,6 +14,7 @@ use two_face::re_exports::syntect::{
 use crate::App;
 use std::ops::Range;
 
+use crate::edit::Editor;
 use crate::git::{self, FileDiff, Kind, Status};
 
 pub const BG: Color = Color::Rgb(19, 20, 23);
@@ -190,7 +191,20 @@ pub fn key_hints(items: &[(&str, &str)]) -> Line<'static> {
 
 /// A key drawn as a pill: half-cell blocks round off the ends.
 pub fn keycap(key: &str) -> [Span<'static>; 3] {
-    [Span::raw("▐").fg(RAISED), Span::raw(key.to_string()).fg(TEXT).bg(RAISED), Span::raw("▌").fg(RAISED)]
+    [Span::raw("▐").fg(RAISED), Span::raw(key_label(key)).fg(TEXT).bg(RAISED), Span::raw("▌").fg(RAISED)]
+}
+
+/// An input's text followed by its cursor; when empty, the cursor comes first and a faint
+/// placeholder follows, since the placeholder isn't typed text.
+pub fn input_spans<'a>(text: &'a str, placeholder: &'static str, cursor: bool) -> Vec<Span<'a>> {
+    let cursor = Span::raw(if cursor { "▏" } else { "" }).fg(ACCENT);
+    if text.is_empty() { vec![cursor, Span::raw(placeholder).fg(FAINT)] } else { vec![Span::raw(text).fg(TEXT), cursor] }
+}
+
+/// Puts a space after ⌘ ⌥ ⌃ ⇧: many fonts draw those glyphs wider than a cell, so the next character
+/// would overlap them.
+pub fn key_label(key: &str) -> String {
+    key.chars().flat_map(|c| [Some(c), "⌘⌥⌃⇧".contains(c).then_some(' ')]).flatten().collect()
 }
 
 /// A popup surface with even padding on every side. A cell is about twice as tall as it is wide, so
@@ -265,17 +279,28 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
 
 /// Quiet by default: a confirmation on the left, one contextual hint on the right.
 fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
-    if let Some(notice) = &app.notice {
-        frame.render_widget(Line::from(Span::raw(format!("  ✓ {notice}")).fg(ADD_FG)), area);
+    if let Some((_, editor)) = &app.editor {
+        let location = format!("  INSERT  {}:{}", editor.path, editor.line);
+        frame.render_widget(Line::from(Span::raw(location).fg(ACCENT).bold()), area);
+    } else if let Some(notice) = &app.notice {
+        let fg = if notice.starts_with('✕') { DEL_FG } else { ADD_FG };
+        frame.render_widget(Line::from(Span::raw(format!("  {notice}")).fg(fg)), area);
     }
-    let hints: &[(&str, &str)] = if app.selection.is_some() { &[("c", "comment"), ("esc", "cancel")] } else { &[("⌥/", "shortcuts")] };
+    let hints: &[(&str, &str)] = if app.editor.is_some() {
+        &[("esc", "save"), ("↑↓", "line"), ("⏎", "split")]
+    } else if app.selection.is_some() {
+        &[("c", "comment"), ("esc", "cancel")]
+    } else {
+        &[("⌥/", "shortcuts")]
+    };
     let spans: Vec<Span> = hints
         .iter()
-        .flat_map(|(key, label)| [Span::raw(*key).fg(MUTED), Span::raw(format!(" {label}  ")).fg(FAINT)])
+        .flat_map(|(key, label)| [Span::raw(key_label(key)).fg(MUTED), Span::raw(format!(" {label}  ")).fg(FAINT)])
         .collect();
     let hint = Line::from(spans);
     let width = hint.width() as u16;
-    app.help_hint = if app.selection.is_some() { Rect::default() } else { Rect { x: area.right().saturating_sub(width), width, ..area } };
+    let shortcuts = app.selection.is_none() && app.editor.is_none();
+    app.help_hint = if shortcuts { Rect { x: area.right().saturating_sub(width), width, ..area } } else { Rect::default() };
     frame.render_widget(hint.right_aligned(), area);
 }
 
@@ -285,13 +310,41 @@ fn draw_body(frame: &mut Frame, app: &App, area: Rect) {
     for (i, &(row, segment)) in app.lines.iter().skip(app.scroll).take(area.height as usize).enumerate() {
         let rect = Rect { y: area.y + i as u16, height: 1, ..area };
         let is_selected = selected.as_ref().is_some_and(|range| range.contains(&row));
-        draw_row(frame, app, &app.rows[row], segment, rect, width, is_selected);
+        match &app.editor {
+            Some((edited, editor)) if *edited == row => draw_edit_row(frame, editor, segment, rect, width),
+            _ => draw_row(frame, app, &app.rows[row], segment, rect, width, is_selected),
+        }
     }
     // Sticky header: keep the current file's card pinned while scrolling through it.
     let file = app.current_file();
     if app.file_rows[file] < app.scroll {
         draw_row(frame, app, &Row::Header(file), 0, Rect { height: 1, ..area }, width, false);
     }
+}
+
+/// The line being edited: plain text with a caret, scrolled sideways to keep the caret in view.
+/// Wrapped continuation rows stay empty, since the edited text isn't wrapped.
+fn draw_edit_row(frame: &mut Frame, editor: &Editor, segment: usize, area: Rect, width: usize) {
+    let num = if segment == 0 { editor.line.to_string() } else { String::new() };
+    let mut out = vec![Span::raw("▌").fg(ACCENT), Span::raw(format!("{num:>width$}   ")).fg(ACCENT).bold()];
+    if segment == 0 {
+        // Tabs show as four spaces, as in the rest of the diff; the caret sits on a tab's first cell.
+        let shown = |text: &str| text.replace('\t', "    ");
+        let (before, rest) = editor.text.split_at(editor.text.char_indices().nth(editor.col).map_or(editor.text.len(), |(i, _)| i));
+        let mut rest = rest.chars();
+        let (caret, pad) = match rest.next() {
+            Some('\t') => (" ".to_string(), "   "),
+            Some(c) => (c.to_string(), ""),
+            None => (" ".to_string(), ""),
+        };
+        let before = shown(before);
+        let room = (area.width as usize).saturating_sub(width + 5);
+        let skip = before.chars().count().saturating_sub(room);
+        out.push(Span::raw(before.chars().skip(skip).collect::<String>()).fg(TEXT));
+        out.push(Span::raw(caret).fg(BG).bg(ACCENT));
+        out.push(Span::raw(format!("{pad}{}", shown(rest.as_str()))).fg(TEXT));
+    }
+    frame.render_widget(Line::from(out).bg(FIELD), area);
 }
 
 /// How many screen lines a row takes when code wraps at `wrap` columns (0 = no wrapping).
@@ -423,12 +476,8 @@ fn draw_picker(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let [input, _, list_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
-    let query = if picker.query.is_empty() {
-        Span::raw("Filter files…").fg(FAINT)
-    } else {
-        Span::raw(picker.query.as_str()).fg(TEXT)
-    };
-    frame.render_widget(Line::from(vec![Span::raw(" › ").fg(ACCENT), query, Span::raw("▏").fg(ACCENT)]), input);
+    let query = input_spans(&picker.query, "Filter files…", true);
+    frame.render_widget(Line::from([vec![Span::raw(" › ").fg(ACCENT)], query].concat()), input);
 
     let items: Vec<ListItem> = picker
         .matches

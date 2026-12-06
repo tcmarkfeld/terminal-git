@@ -98,6 +98,22 @@ pub fn commit(message: &str, paths: &[&str]) -> Result<String> {
     Ok(run(&["rev-parse", "--short", "HEAD"])?.trim().to_string())
 }
 
+/// Throws away every change to the file, staged or not, back to HEAD. New files are deleted.
+pub fn discard(file: &FileDiff) -> Result<()> {
+    if let Some(old) = &file.old_path {
+        run(&["restore", "--source=HEAD", "--staged", "--worktree", "--", old])?;
+    }
+    if matches!(file.status, Status::Added | Status::Renamed) {
+        run(&["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", &file.path])?;
+        if std::path::Path::new(&file.path).exists() {
+            std::fs::remove_file(&file.path).with_context(|| format!("couldn't delete {}", file.path))?;
+        }
+    } else {
+        run(&["restore", "--source=HEAD", "--staged", "--worktree", "--", &file.path])?;
+    }
+    Ok(())
+}
+
 pub fn push(branch: &str) -> Result<()> {
     if run(&["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
         bail!("Nothing to push yet, make a commit first");

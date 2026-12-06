@@ -1,6 +1,7 @@
 mod agent;
 mod comment;
 mod commit;
+mod edit;
 mod git;
 mod help;
 mod update;
@@ -29,6 +30,7 @@ use two_face::re_exports::syntect::{highlighting::Theme, parsing::SyntaxSet};
 
 use comment::CommentDialog;
 use commit::{Action, CommitDialog};
+use edit::{Edit, Editor};
 use git::{FileDiff, Kind, Repo};
 use view::Row;
 
@@ -80,6 +82,8 @@ pub struct App {
     notice: Option<String>,
     /// The shortcuts overlay is open.
     help: bool,
+    /// Insert mode: the line being edited and the index of its row in `rows`.
+    editor: Option<(usize, Editor)>,
     /// Where the footer's "⌥/ shortcuts" hint is drawn, so clicking it opens the overlay.
     help_hint: Rect,
     /// Runs after the next draw so the dialog can show progress first.
@@ -99,7 +103,8 @@ impl App {
         }
         let anchor = (!self.files.is_empty()).then(|| {
             let file = self.current_file();
-            (self.files[file].path.clone(), self.scroll - self.file_rows[file])
+            // At the very top, scroll sits on the spacer above the first header.
+            (self.files[file].path.clone(), self.scroll.saturating_sub(self.file_rows[file]))
         });
         self.files = files;
         self.selection = None;
@@ -238,6 +243,97 @@ impl App {
         }
     }
 
+    /// The row showing `line` of the working file `path`, if it's in the diff.
+    fn find_line(&self, path: &str, line: u32) -> Option<usize> {
+        let file = self.files.iter().position(|f| f.path == path)?;
+        let start = self.header_rows[file];
+        let end = self.header_rows.get(file + 1).copied().unwrap_or(self.rows.len());
+        (start..end).find(|&row| matches!(self.rows[row], Row::Code { kind, num, .. } if kind != Kind::Removed && num == line))
+    }
+
+    /// The working-file line number of the next editable row above or below `row`, in the same file.
+    fn adjacent_line(&self, row: usize, down: bool) -> Option<u32> {
+        let file = self.file_of_row(row);
+        let editable = |r: &usize| self.file_of_row(*r) == file && matches!(self.rows[*r], Row::Code { kind, .. } if kind != Kind::Removed);
+        let next = if down { (row + 1..self.rows.len()).find(editable) } else { (0..row).rev().find(editable) };
+        next.and_then(|r| if let Row::Code { num, .. } = self.rows[r] { Some(num) } else { None })
+    }
+
+    /// Enters insert mode on the selected line, or the editable line nearest the middle of the screen.
+    fn start_edit(&mut self) {
+        // In a custom range like `tg main...HEAD`, the new side isn't the file on disk.
+        if !self.args.is_empty() {
+            self.notice = Some("✕ Editing works on the working tree only".into());
+            return;
+        }
+        let editable = |row: usize| matches!(self.rows[row], Row::Code { kind, .. } if kind != Kind::Removed);
+        let row = match self.selection {
+            Some((_, cursor)) if editable(cursor) => Some(cursor),
+            _ => {
+                let middle = self.scroll + self.height / 2;
+                let visible = self.scroll + 1..(self.scroll + self.height).min(self.lines.len());
+                visible.filter(|&i| editable(self.lines[i].0)).min_by_key(|&i| i.abs_diff(middle)).map(|i| self.lines[i].0)
+            }
+        };
+        let Some(row) = row else { return };
+        let Row::Code { num, .. } = self.rows[row] else { return };
+        let path = self.files[self.file_of_row(row)].path.clone();
+        self.selection = None;
+        self.open_editor(&path, num, None);
+    }
+
+    fn open_editor(&mut self, path: &str, line: u32, col: Option<usize>) {
+        let Some(row) = self.find_line(path, line) else {
+            self.notice = Some(format!("✓ Saved · line {line} is no longer in the diff"));
+            return;
+        };
+        match Editor::open(path, line, col) {
+            Ok(editor) => {
+                self.editor = Some((row, editor));
+                self.reveal(row);
+            }
+            Err(err) => self.notice = Some(format!("✕ {err}")),
+        }
+    }
+
+    /// Handles a key in insert mode. Changes that touch more than the current line's text are
+    /// written to disk right away, then the diff is reloaded and the caret found again.
+    fn edit_key(&mut self, key: KeyEvent) {
+        let Some((row, mut editor)) = self.editor.take() else { return };
+        let step = editor.on_key(key);
+        let next = match step {
+            Edit::Typing => {
+                self.editor = Some((row, editor));
+                return;
+            }
+            Edit::Exit => editor.save().map(|()| None),
+            Edit::Up | Edit::Down => match self.adjacent_line(row, step == Edit::Down) {
+                Some(line) => editor.save().map(|()| Some((line, editor.col))),
+                None => {
+                    self.editor = Some((row, editor));
+                    return;
+                }
+            },
+            Edit::Split => editor.save().and_then(|()| editor.split()).map(|col| Some((editor.line + 1, col))),
+            Edit::JoinUp if editor.line == 1 => {
+                self.editor = Some((row, editor));
+                return;
+            }
+            Edit::JoinUp => editor.save().and_then(|()| editor.join_up()).map(|col| Some((editor.line - 1, col))),
+        };
+        match next {
+            Err(err) => self.notice = Some(format!("✕ {err}")),
+            Ok(next) => {
+                // A failed reload (say, mid-rebase) leaves the old diff up; the watcher retries.
+                self.reload().ok();
+                match next {
+                    Some((line, col)) => self.open_editor(&editor.path, line, Some(col)),
+                    None => self.notice = Some(format!("✓ Saved {}", editor.path)),
+                }
+            }
+        }
+    }
+
     fn open_comment(&mut self) {
         let Some((anchor, cursor)) = self.selection else { return };
         let (start, end) = (anchor.min(cursor), anchor.max(cursor));
@@ -309,6 +405,13 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let cmd = key.modifiers.contains(KeyModifiers::SUPER);
         self.notice = None;
+        if self.editor.is_some() {
+            if matches!(key.code, KeyCode::Char('c') if ctrl) {
+                return Ok(false);
+            }
+            self.edit_key(key);
+            return Ok(true);
+        }
         if self.help {
             if matches!(key.code, KeyCode::Char('c') if ctrl) {
                 return Ok(false);
@@ -324,7 +427,7 @@ impl App {
                     if dialog.on_key(key)
                         && let Some(sent) = dialog.send()
                     {
-                        self.notice = Some(sent);
+                        self.notice = Some(format!("✓ {sent}"));
                         self.comment = None;
                         self.selection = None;
                     }
@@ -442,6 +545,7 @@ impl App {
             KeyCode::Char('o') => self.set_collapsed(self.current_file(), false),
             KeyCode::Char('r') => self.reload()?,
             KeyCode::Char('v') => self.start_selection(),
+            KeyCode::Char('i') => self.start_edit(),
             _ => {}
         }
         self.clamp_scroll();
@@ -459,6 +563,10 @@ impl App {
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) {
+        // Mid-edit, clicks would start a selection or collapse a file; only scrolling goes through.
+        if self.editor.is_some() && matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_)) {
+            return;
+        }
         let click = mouse.kind == MouseEventKind::Down(MouseButton::Left);
         if self.help {
             self.help = !click;
@@ -540,8 +648,9 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, changes: &mpsc::Receiver<(
         if changes.try_iter().count() > 0 {
             app.stale = true;
         }
-        // Popups and a selection hold indices into the current rows; reload once they're done.
-        if app.stale && app.picker.is_none() && app.commit.is_none() && app.comment.is_none() && app.selection.is_none() {
+        // Popups, a selection, and insert mode hold indices into the current rows; reload once they're done.
+        let busy = app.picker.is_some() || app.commit.is_some() || app.comment.is_some() || app.selection.is_some() || app.editor.is_some();
+        if app.stale && !busy {
             app.stale = false;
             // A transient git failure (e.g. mid-rebase) shouldn't kill the viewer; the next change retries.
             app.reload().ok();
@@ -597,6 +706,7 @@ fn main() -> Result<()> {
         selection: None,
         notice: None,
         help: false,
+        editor: None,
         help_hint: Rect::default(),
         pending: None,
         stale: false,
