@@ -201,6 +201,32 @@ pub fn input_spans<'a>(text: &'a str, placeholder: &'static str, cursor: bool) -
     if text.is_empty() { vec![cursor, Span::raw(placeholder).fg(FAINT)] } else { vec![Span::raw(text).fg(TEXT), cursor] }
 }
 
+/// Fits a file row's "name  dir" into `room` columns so whatever follows it stays visible. The
+/// directory shrinks first, cut in the middle so both ends stay readable; with too little room
+/// left for it, it's dropped and the name is cut instead. Returns the name and the directory part
+/// with its leading gap, ready to draw.
+pub fn fit_path(name: &str, dir: &str, room: usize) -> (String, String) {
+    let dir_room = room.saturating_sub(name.chars().count() + 2);
+    if dir.is_empty() || dir_room < 6 {
+        return (truncate_middle(name, room), String::new());
+    }
+    (name.to_string(), format!("  {}", truncate_middle(dir, dir_room)))
+}
+
+/// Shortens `text` to `max` characters by replacing its middle with "…".
+fn truncate_middle(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let keep = max - 1;
+    let (left, right) = (keep - keep / 2, keep / 2);
+    chars[..left].iter().chain(std::iter::once(&'…')).chain(&chars[chars.len() - right..]).collect()
+}
+
 /// Puts a space after ⌘ ⌥ ⌃ ⇧: many fonts draw those glyphs wider than a cell, so the next character
 /// would overlap them.
 pub fn key_label(key: &str) -> String {
@@ -487,12 +513,14 @@ fn draw_picker(frame: &mut Frame, app: &mut App, area: Rect) {
             let (dir, name) = file.path.rsplit_once('/').map_or(("", file.path.as_str()), |(d, n)| (d, n));
             let (letter, fg) = status_letter(file.status);
             let stats = format!("+{} -{}", file.added, file.removed);
-            let used = 4 + name.chars().count() + 2 + dir.chars().count() + stats.len() + 2;
-            let pad = (list_area.width as usize).saturating_sub(used);
+            // Status column on the left, counts and a margin on the right, and at least one space between.
+            let (fixed, end) = (4, stats.len() + 2);
+            let (name, dir) = fit_path(name, dir, (list_area.width as usize).saturating_sub(fixed + end + 1));
+            let pad = (list_area.width as usize).saturating_sub(fixed + name.chars().count() + dir.chars().count() + end);
             ListItem::new(Line::from(vec![
                 Span::raw(format!(" {letter}  ")).fg(fg),
                 Span::raw(name).fg(TEXT),
-                Span::raw(format!("  {dir}")).fg(MUTED),
+                Span::raw(dir).fg(MUTED),
                 Span::raw(" ".repeat(pad)),
                 Span::raw(format!("+{}", file.added)).fg(ADD_FG),
                 Span::raw(format!(" -{}", file.removed)).fg(DEL_FG),
@@ -503,4 +531,18 @@ fn draw_picker(frame: &mut Frame, app: &mut App, area: Rect) {
     let list = List::new(items).highlight_style(Style::new().bg(RAISED));
     frame.render_stateful_widget(list, list_area, &mut picker.state);
     picker.list_area = list_area;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_paths_shrink_from_the_middle() {
+        assert_eq!(truncate_middle("apps/wordpress-developer-agent/agent/lib", 15), "apps/wo…ent/lib");
+        let (name, dir) = fit_path("client.ts", "apps/wordpress-developer-agent/agent/lib", 30);
+        assert_eq!((name.as_str(), dir.as_str()), ("client.ts", "  apps/word…agent/lib"));
+        // No useful room for the folder: drop it, then cut the name.
+        assert_eq!(fit_path("search_call_transcripts.ts", "apps", 12), ("search…ts.ts".to_string(), String::new()));
+    }
 }

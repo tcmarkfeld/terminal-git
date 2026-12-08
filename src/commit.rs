@@ -9,7 +9,7 @@ use ratatui::{
 };
 
 use crate::git::{self, FileDiff};
-use crate::view::{ACCENT, ADD_FG, BG, DEL_FG, FAINT, FIELD, MUTED, RAISED, TEXT, input_spans, key_hints, panel, status_letter};
+use crate::view::{ACCENT, ADD_FG, BG, DEL_FG, FAINT, FIELD, MUTED, RAISED, TEXT, fit_path, input_spans, key_hints, panel, status_letter};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Action {
@@ -273,8 +273,10 @@ pub fn draw(frame: &mut Frame, dialog: &mut CommitDialog, files: &[FileDiff], ar
             let (dir, name) = file.path.rsplit_once('/').map_or(("", file.path.as_str()), |(d, n)| (d, n));
             let (letter, fg) = status_letter(file.status);
             let stats = format!("+{} -{}", file.added, file.removed);
-            let used = 7 + name.chars().count() + 2 + dir.chars().count() + stats.len() + UNDO_WIDTH as usize;
-            let pad = (list_area.width as usize).saturating_sub(used);
+            // Checkbox and status on the left, counts and the undo button on the right, and a space between.
+            let (fixed, end) = (6, stats.len() + UNDO_WIDTH as usize);
+            let (name, dir) = fit_path(name, dir, (list_area.width as usize).saturating_sub(fixed + end + 1));
+            let pad = (list_area.width as usize).saturating_sub(fixed + name.chars().count() + dir.chars().count() + end);
             // A revert arrow in a pill-shaped button; red while its discard prompt is open.
             let (pill, arrow) = if dialog.confirm_discard == Some(i) { (DEL_FG, BG) } else { (FIELD, TEXT) };
             let undo = [
@@ -287,7 +289,7 @@ pub fn draw(frame: &mut Frame, dialog: &mut CommitDialog, files: &[FileDiff], ar
                 check,
                 Span::raw(format!("{letter}  ")).fg(fg),
                 Span::raw(name).fg(if selected { TEXT } else { MUTED }),
-                Span::raw(format!("  {dir}")).fg(FAINT),
+                Span::raw(dir).fg(FAINT),
                 Span::raw(" ".repeat(pad)),
                 Span::raw(format!("+{}", file.added)).fg(ADD_FG),
                 Span::raw(format!(" -{}", file.removed)).fg(DEL_FG),
